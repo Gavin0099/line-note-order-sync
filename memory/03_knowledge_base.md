@@ -59,3 +59,11 @@
 - Fix commit: 10f2d6bbf23f85f618c7e59c2c213d754bba1f91
 - Test evidence: synthetic body dates no longer hide the real in-range card, and a missing intermediate footer refuses the report. Native OCR replay of previously captured screenshots matched the original inventory totals.
 - Daily record: memory/2026-11-10.md (memory_record, commit 10f2d6bbf23f85f618c7e59c2c213d754bba1f91).
+
+## CANDIDATE / UNREVIEWED: Keep adjacent authors separated after a missed footer
+
+- Root cause: discarding an unverified footer could join its post to a later ordinary author's card. The known-author name check alone could not see that boundary.
+- Fix: if a date-shaped OCR row without a verified footer is followed by a possible new header at the observed layout positions, refuse the report before opening any comments. A footer verified in an overlapping frame is still usable.
+- Fix commit: 88a27db6940de23c467249587a76c344740f8723
+- Test evidence: reproduced before the fix for a synthetic ordinary author; the final regression covers ordinary and admin headers, overlapping verification, and preserved captured inventory counts. 199 product tests passed, 1 platform skip.
+- Daily record: memory/2026-11-10.md (memory_record, commit 88a27db6940de23c467249587a76c344740f8723).
