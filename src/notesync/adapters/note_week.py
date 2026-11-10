@@ -11,7 +11,7 @@ from time import sleep
 
 from notesync.adapters.line_navigation import default_chat, notebook_action, open_notebook
 from notesync.adapters.note_auto import Footer, NotebookViewport, collect_comments
-from notesync.adapters.note_ocr import CaptureCancelled, capture_frame, header_key, prompt, run_native
+from notesync.adapters.note_ocr import TIMESTAMP, CaptureCancelled, capture_frame, header_key, prompt, run_native
 from notesync.domain.models import MAX_NOTE_COMMENTS, ContractError
 from notesync.exporters.note_xlsx import Worksheet, write_workbook
 from notesync.parser.note_dates import TAIPEI, deadline_from_text, publication_date, report_dates, reviewed_cutoff
@@ -76,6 +76,17 @@ def identify_post(lines: list[dict], *, width: float, first: bool) -> tuple[str,
     return "", False, lines
 
 
+def check_for_unverified_boundary(card: list[dict], *, width: float, scale: float, height: int) -> None:
+    """Refuse a possible split when a date without a verified icon precedes another header."""
+    header_positions = [row["world"] for row in card if 36 <= row["x"] * width <= 90]
+    for row in card:
+        if not (9 <= row["x"] * width <= 24 and TIMESTAMP.fullmatch(row["text"].strip())):
+            continue
+        date_bottom = row["world"] + row["h"] * height
+        if any(16 * scale <= position - date_bottom <= 105 * scale for position in header_positions):
+            raise ContractError("可能有未驗證的貼文頁尾，無法確認留言歸屬，未輸出週報")
+
+
 def scroll_feed(view: NotebookViewport, image: Path) -> tuple[int, dict, Path]:
     points = int(view.height * .40)
     view.scroll(-points)
@@ -132,6 +143,7 @@ def inventory(view: NotebookViewport, start: date, end: date, now: datetime) -> 
                 continue
             card = sorted((row for row in lines if boundary + 14 < row["world"] < position - 30),
                           key=lambda row: (row["world"], row["x"]))
+            check_for_unverified_boundary(card, width=view.width, scale=frame["width"] / view.width, height=height)
             first = boundary < 0
             boundary = position
             lines = [row for row in lines if row["world"] > boundary + 14]

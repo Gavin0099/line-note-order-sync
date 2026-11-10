@@ -150,7 +150,7 @@ def test_feed_inventory_walks_through_older_boundary_without_duplicate_posts(mon
 
     view = NotebookViewport(Path("ocr"), Path("controls"), Path("."), 0, 428, 806, .09)
     names = iter(map(Path, ("first.png", "second.png", "third.png")))
-    verified = {"first.png": (559,), "second.png": (259, 616), "third.png": (316, 487, 721)}
+    verified = {"first.png": (), "second.png": (259, 616), "third.png": (316, 487, 721)}
 
     def capture():
         return {"width": 428, **next(frames)}, next(names)
@@ -173,20 +173,23 @@ def test_feed_inventory_walks_through_older_boundary_without_duplicate_posts(mon
     ]
 
 
-def test_feed_inventory_refuses_older_footer_if_an_earlier_card_is_unverified():
+@pytest.mark.parametrize("next_author", ["Ray版媽", "一般成員"])
+def test_feed_inventory_refuses_to_join_cards_across_an_unverified_footer(monkeypatch, next_author):
     class View:
         width = 428
 
         def capture(self):
             rows = [("Mei版媽", .12, .20), ("#漏驗商品 #1108結團", .035, .25),
-                    ("11月8日 上午9:30", .035, .40), ("Ray版媽", .12, .48),
-                    ("#較早商品", .035, .53), ("11月2日 上午9:30", .035, .78)]
-            return {"height": 806, "lines": [dict(text=text, x=x, y=y) for text, x, y in rows]}, Path("feed.png")
+                    ("11月8日 上午9:30", .035, .40), (next_author, .12, .48),
+                    ("#另一商品", .035, .53), ("11月7日 上午9:30", .035, .78)]
+            return {"width": 428, "height": 806,
+                    "lines": [dict(text=text, x=x, y=y, h=.018) for text, x, y in rows]}, Path("feed.png")
 
         def footers(self, _frame, _image):
-            return [Footer("11月2日上午9:30", .125, .754, .798, 0)]
+            return [Footer("11月7日上午9:30", .125, .754, .798, 1)]
 
-    with pytest.raises(ContractError, match="兩個貼文作者之間的發文日期讀不到"):
+    monkeypatch.setattr(note_week, "advance_feed", lambda view, _image: (0, *view.capture()))
+    with pytest.raises(ContractError, match="可能有未驗證的貼文頁尾"):
         note_week.inventory(View(), date(2026, 11, 3), TODAY, NOW)
 
 
