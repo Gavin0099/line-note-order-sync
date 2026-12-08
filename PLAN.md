@@ -19,6 +19,8 @@
 ## Active Sprint
 
 - [x] 核對 `main` 最新版本為 PR #6 合併提交 `4288533`，包含週報截止時間與貼文邊界修正。
+- [x] LINE 週報與 Mei 交接。原 `capture-week` 同檔產生「包書明細」，僅帶入已擷取、沒有待核對留言且可與總表對齊的 A、B 款。歷史週報可用 `weekly-export` 加入同一格式。以既有週報重播匯出 21 件，網站正式環境保存與讀回另行驗證。
+- [x] 整合 `codex/line-note-capture` 的本機提交及上游 `a020747`。週報保留保守的截止時間解析、貼文邊界檢查和 Mei 匯入工作表。
 - [x] PR #1 審查修正：暱稱彙總、S08 完整性／多篇／結團、人工宣告標記與效益量測。
 - [x] PR #2 獨立 final-head 審查及 Windows／Linux CI；main 合併結果與已審 tree 一致。
 - [x] S00 PRD／資料契約、商品設定、合成正反案例、擷取模板與可安裝 CLI 骨架。
@@ -88,7 +90,7 @@ S01 的本機 Mac 輔助使用實測可保存視窗公開的原始介面文字�
 - 缺少來源身分時不得推定改單或取消；部分／未知快照不得成為正式叫貨報表依據。
 - 安裝 agent instruction／lifecycle 檔不代表目前 Codex desktop 或其他 host 已實際觸發，
   runtime fixture smoke、Git hook trigger、原生 host lifecycle 分開記錄。
-- 2026-12-08：本機副本已透過 F-7 安裝 AI Governance `3c8c22d7`，submodule 版本與鎖定檔共同記錄此版本。原工作分支與上游的日期解析和對應測試須在整合時核對。
+- 2026-12-08：AI Governance `3c8c22d7` 已從 F-7 更新副本帶回工作分支，submodule 版本與鎖定檔共同記錄此版本。實際 Codex 工作階段的 hooks 仍待驗證。
 
 ## Anti-Goals
 
