@@ -65,9 +65,11 @@ def normalize_lifecycle_payload(
     event_type: str,
     surface: str,
 ) -> dict[str, Any]:
-    if event_type not in {"session_start", "session_end"}:
+    if event_type not in {"session_start", "session_end", "agent_stop"}:
         raise ValueError(f"unsupported lifecycle event_type: {event_type}")
     resolved_surface = _resolve_surface(payload, surface)
+    if event_type == "agent_stop" and resolved_surface != "vscode":
+        raise ValueError("agent_stop is the VS Code Stop execution point only")
 
     session_id = _validate_session_id(_first_text(payload, "session_id", "sessionId"))
     cwd = _first_text(payload, "cwd")
@@ -105,6 +107,9 @@ def _git_hook_config_path(project_root: Path) -> Path | None:
     completed = subprocess.run(
         [
             "git",
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
             "-c",
             f"safe.directory={project_root.as_posix()}",
             "-C",
@@ -119,6 +124,11 @@ def _git_hook_config_path(project_root: Path) -> Path | None:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
+        # The copied bridge has no framework imports yet. Discover it with no
+        # inherited Git settings, then validate the original environment before
+        # lifecycle dispatch below. Never sanitize an unsafe setting into trust.
+        env={key: value for key, value in os.environ.items()
+             if not key.upper().startswith("GIT_")},
     )
     raw_path = (completed.stdout or "").strip()
     if completed.returncode != 0 or not raw_path:
@@ -127,6 +137,18 @@ def _git_hook_config_path(project_root: Path) -> Path | None:
     if not path.is_absolute():
         path = project_root / path
     return path.resolve()
+
+
+def _isolated_child_environment() -> dict[str, str]:
+    # A copied bridge can target a framework older than the Git-env validator.
+    # With no Git settings there is nothing to validate; preserve that legacy
+    # path. Any Git setting still requires the complete validator, fail-closed.
+    environment = dict(os.environ)
+    if not any(key.upper().startswith("GIT_") for key in environment):
+        return environment
+    from runtime_hooks.core._git_environment import isolated_git_environment
+
+    return isolated_git_environment()
 
 
 def resolve_framework_root(project_root: Path) -> Path:
@@ -183,9 +205,10 @@ def _require_installed_root(project_root: Path, installed_root: Path) -> None:
     payload-derived roots.
     """
     completed = subprocess.run(
-        ["git", "-C", str(project_root), "rev-parse", "--show-toplevel"],
+        ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(project_root), "rev-parse", "--show-toplevel"],
         text=True, encoding="utf-8", errors="replace",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False, timeout=5,
+        env=_isolated_child_environment(),
     )
     toplevel = (completed.stdout or "").strip()
     expected = os.path.normcase(str(installed_root.resolve()))
@@ -232,25 +255,249 @@ def _write_session_envelope(
         anchor = installed_root or project_root
         started = establish_bound_session(
             session_id, anchor, str(project_root),
-            provider=provider, lock_name=".vscode-start.lock",
+            provider=provider, lock_name=_COPILOT_RUNTIME_START_LOCK,
             require_existing=require_existing,
         )
         return {
             "artifact_path": started["session_envelope_path"],
             "schema_version": started["envelope_schema_version"],
             "envelope_status": started["status"],
+            "verified_provider": provider,
         }
 
-    # Copilot CLI resumes keep the same sessionId and send source "resume".
-    # Rewriting the envelope there would move started_at to the resume, so the
-    # same identity rules as the VS Code paths apply.
-    return _preserving_envelope(
-        session_id, project_root, provider=provider, require_existing=source == "resume",
+    # The shared Copilot registration (.github/hooks/ai-governance-copilot.json) runs for
+    # the standalone Copilot CLI and, because VS Code loads that file too, for VS Code
+    # agent mode, with the same session id. One entry decides, so hook order cannot.
+    # The provider is the client the Copilot runtime itself recorded for this session
+    # (owner ruling 2026-11-11); an unknown or missing record establishes nothing.
+    # Resumes keep the same sessionId and send source "resume": an existing identity,
+    # including a v1.0 one, is preserved and never migrated or rebound.
+    require_existing = source == "resume"
+    installed_root = _installed_project_root()
+    if installed_root is not None:
+        _require_installed_root(project_root, installed_root)
+    try:
+        from runtime_hooks.core._bound_session_start import establish_bound_session
+        from governance_tools.copilot_session_state import provider_for_session
+    except ModuleNotFoundError as exc:
+        # A framework without root-bound support or the runtime record reader keeps
+        # the previous v1.0 behaviour; any other import failure is a real error.
+        if exc.name not in (_BOUND_SESSION_MODULE, _SESSION_STATE_MODULE):
+            raise
+        return _preserving_envelope(
+            session_id, project_root, provider=provider, require_existing=require_existing,
+        )
+    verified_provider: str | None = None
+    try:
+        verified_provider = resolved = provider_for_session(session_id)
+    except ValueError:
+        # A resume can preserve an existing identity without the runtime record.
+        # Its stored provider does not verify this start for the id hand-off.
+        from runtime_hooks.core._canonical_closeout import read_session_envelope
+        existing = read_session_envelope(session_id, installed_root or project_root) if require_existing else None
+        if not existing:
+            raise
+        resolved = existing["provider"]
+    anchor = installed_root or project_root
+    started = establish_bound_session(
+        session_id, anchor, str(project_root),
+        provider=resolved, lock_name=_COPILOT_RUNTIME_START_LOCK,
+        require_existing=require_existing,
     )
+    return {
+        "artifact_path": started["session_envelope_path"],
+        "schema_version": started["envelope_schema_version"],
+        "envelope_status": started["status"],
+        "provider": resolved,
+        "verified_provider": verified_provider,
+    }
 
 
 _BOUND_SESSION_MODULE = "runtime_hooks.core._bound_session_start"
+# One lock for every SessionStart that runs on the Copilot runtime (VS Code payload and
+# shared Copilot payload), so two registrations for one session id serialize; name kept from #225.
+_COPILOT_RUNTIME_START_LOCK = ".vscode-start.lock"
+_SESSION_STATE_MODULE = "governance_tools.copilot_session_state"
 _LEGACY_REASON = "framework_without_root_bound_support"
+VSCODE_PROVIDER = "github-copilot-vscode"
+
+
+COPILOT_PROVIDERS = (VSCODE_PROVIDER, "github-copilot")
+
+
+def _prepared_owner(root: Path, sid: str) -> dict[str, Any] | None:
+    """None when this session is the R2 owner of a prepared candidate, else the reason not to act.
+
+    Read only: no owner record means nothing was prepared, and the R2 lock file is not
+    even created. The protected entry re-checks everything under the lock.
+    """
+    from governance_tools import shared_closeout_ownership as ownership
+
+    if not (root / ownership.AREA / "owner.json").exists():
+        return {"ok": True, "status": "no_prepared_candidate"}
+    try:
+        with ownership.execution_exclusion(root, create=False) as lease:
+            owner = ownership._owner(lease)
+    except (ValueError, OSError) as exc:
+        return {"ok": False, "status": "ownership_unavailable", "error": str(exc)}
+    if not owner or owner.get("session_id") != sid or owner.get("state") != "OWNED":
+        return {"ok": True, "status": "no_prepared_candidate"}
+    return None
+
+
+def _protected_closeout(root: Path, sid: str, transcript: Path | None, framework_root: Path) -> dict[str, Any]:
+    """The same protected, receipt-producing entry Codex's native Stop uses; it alone releases R2."""
+    command = [sys.executable, str(framework_root / "governance_tools" / "session_closeout_entry.py"),
+               "--project-root", str(root), "--format", "json", "--agent-id", "copilot",
+               "--trigger-mode", "native_hook", "--session-id", sid]
+    completed = subprocess.run(
+        command, input=json.dumps({"session_id": sid, "transcript_path": str(transcript) if transcript else None}),
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        env=_isolated_child_environment(),
+    )
+    try:
+        entry = json.loads(completed.stdout) if completed.stdout.strip() else {}
+    except json.JSONDecodeError:
+        entry = {}
+    return {
+        "ok": completed.returncode == 0,
+        "status": "closeout_invoked",
+        "closeout_exit_code": completed.returncode,
+        "closeout_status": entry.get("closeout_status"),
+        "closeout_error": entry.get("error"),
+        "closeout_receipt_artifact": entry.get("closeout_receipt_artifact"),
+    }
+
+
+def _agent_stop(normalized: dict[str, Any], framework_root: Path) -> dict[str, Any]:
+    """VS Code Stop: an execution point for an already prepared closeout, nothing more.
+
+    Stop fires at the end of every agent turn and is not session end. It never prepares
+    a candidate, never releases ownership by itself and never treats task DONE as the
+    end of the session. Only when this VS Code session is the R2 owner of a prepared
+    candidate does it run the same protected entry Codex's native Stop uses, which
+    validates identity, transcript and release proof again and fails closed.
+    """
+    root = normalized["project_root"]
+    sid = normalized["session_id"]
+    from runtime_hooks.core._canonical_closeout import read_session_envelope
+
+    envelope = read_session_envelope(sid, root) or {}
+    if envelope.get("schema_version") != "1.1" or envelope.get("provider") != VSCODE_PROVIDER:
+        return {"ok": True, "status": "no_governed_vscode_identity"}
+    not_prepared = _prepared_owner(root, sid)
+    if not_prepared is not None:
+        return not_prepared
+    return _protected_closeout(root, sid, normalized["transcript_path"], framework_root)
+
+
+def _prepared_session_end(
+    normalized: dict[str, Any], framework_root: Path, *, surface: str,
+) -> dict[str, Any] | None:
+    """Session end of a root-bound Copilot session that prepared an R2 candidate (review on #297).
+
+    Root-bound Copilot CLI sessions can now prepare, so their sessionEnd must release R2
+    through the protected entry; the direct session_end hook never produces release proof
+    and would leave the owner OWNED. The transcript is the runtime's own record of the
+    session (session-state/<id>/events.jsonl) when the payload names none; the entry
+    validates it exactly as for VS Code. None leaves dispatch to the unprepared
+    session-end handling; only CLI sessions retain the legacy closeout path.
+    """
+    root = normalized["project_root"]
+    sid = normalized["session_id"]
+    try:
+        from runtime_hooks.core._canonical_closeout import read_session_envelope
+        from governance_tools import copilot_session_state
+    except ModuleNotFoundError:
+        return None
+    envelope = read_session_envelope(sid, root) or {}
+    if envelope.get("schema_version") != "1.1" or envelope.get("provider") not in COPILOT_PROVIDERS:
+        return None
+    # The shared camel-case payload identifies a transport. The bound envelope
+    # identifies the provider for the automatic bridge's response.
+    attribution = {"provider": envelope["provider"]} if surface == "auto" else {}
+    not_prepared = _prepared_owner(root, sid)
+    if not_prepared is not None:
+        # Nothing prepared: the existing path. R2 busy: fail closed rather than run a
+        # closeout that cannot release while another closeout holds the lock.
+        return None if not_prepared["status"] == "no_prepared_candidate" else {**not_prepared, **attribution}
+    transcript = normalized["transcript_path"]
+    if transcript is None:
+        transcript = copilot_session_state.session_state_dir(sid) / "events.jsonl"
+    return {**_protected_closeout(root, sid, transcript, framework_root), **attribution}
+
+
+def _is_unprepared_vscode_end(normalized: dict[str, Any], *, surface: str) -> bool:
+    if normalized["surface"] == "vscode":
+        return True
+
+    from runtime_hooks.core._canonical_closeout import read_session_envelope
+
+    sid = normalized["session_id"]
+    envelope = read_session_envelope(sid, normalized["project_root"]) or {}
+    provider = envelope.get("provider")
+    if provider in COPILOT_PROVIDERS or surface != "auto":
+        return provider == VSCODE_PROVIDER
+
+    # The shared hook can receive a VS Code event before any valid session
+    # envelope exists. Runtime identity can select the no-write route.
+    try:
+        from governance_tools.copilot_session_state import provider_for_session
+    except ModuleNotFoundError as exc:
+        if exc.name != _SESSION_STATE_MODULE:
+            raise
+        return False
+    try:
+        return provider_for_session(sid) == VSCODE_PROVIDER
+    except ValueError:
+        return False
+
+
+def _session_id_context(result: dict[str, Any], *, verified_provider: str | None) -> dict[str, Any]:
+    """Hand off a root-bound Copilot id for formal closeout preparation.
+
+    CLI needs this start's provider verification and governed sessionStart/sessionEnd wiring;
+    it closes out a prepared session when it ends. VS Code can name a preserved
+    root-bound identity on resume, and its Stop hook runs after the turn. The
+    note proves nothing; R2 still checks the envelope, repository, transcript and ownership.
+    """
+    provider = result.get("provider")
+    if (provider not in COPILOT_PROVIDERS
+            or result.get("session_envelope_binding") != "root_bound"):
+        return {}
+    if provider == "github-copilot":
+        if verified_provider != provider:
+            return {}
+        from governance_tools.hook_install_validator import copilot_cli_session_id_wired
+
+        if not copilot_cli_session_id_wired(
+            Path(result["project_root"]), framework_root=Path(result["framework_root"]),
+        ):
+            return {}
+        note = (
+            "AI Governance: the platform session id of this Copilot CLI session is "
+            f"{result['session_id']}. The SessionStart hook bound it to {result['project_root']}. "
+            "Use it as <session-id> for prepare_closeout_candidate.py, and only at an "
+            "owner-authorized closeout (AGENTS.base.md, Session Closeout Obligation); never take "
+            "an id from artifacts/runtime/.current-session-id. After PREPARED, the CLI sessionEnd "
+            "hook runs the formal closeout when the session ends (not after the turn): "
+            "report PREPARED / PENDING_HOOK, and do not run manual_fallback. Only R2 evidence "
+            "(valid closeout, RELEASED ownership) confirms success. A resumed CLI session loads "
+            "repository hooks only with persistent folder trust; --trust-folder cannot be combined "
+            "with --resume. This note is not proof of identity."
+        )
+        return {"additionalContext": note}
+    note = (
+        f"AI Governance: the platform session id of this VS Code Copilot session is "
+        f"{result['session_id']}. The SessionStart hook bound it to {result['project_root']}. "
+        "Use it as <session-id> for prepare_closeout_candidate.py, and only at an "
+        "owner-authorized closeout (AGENTS.base.md, Session Closeout Obligation); never take "
+        "an id from artifacts/runtime/.current-session-id. After PREPARED, the VS Code Stop "
+        "hook runs the formal closeout after your turn: report PREPARED / PENDING_HOOK, and do "
+        "not run manual_fallback. Only R2 evidence (valid closeout, RELEASED ownership) "
+        "confirms success. This note is not proof of identity."
+    )
+    return {"additionalContext": note}
 
 
 def _legacy_vscode_envelope(
@@ -313,6 +560,10 @@ def _run_session_end(
     session_id: str,
     transcript_path: Path | None,
 ) -> dict[str, Any]:
+    _isolated_child_environment()
+    for name in tuple(os.environ):
+        if name.upper().startswith("GIT_"):
+            del os.environ[name]
     from governance_tools.session_end_hook import run_session_end_hook
 
     return run_session_end_hook(
@@ -322,12 +573,29 @@ def _run_session_end(
     )
 
 
+def _resume_plan_context(project_root: Path, max_chars: int) -> str:
+    heading = "Current PLAN.md excerpt:\n"
+    if type(max_chars) is not int or max_chars <= len(heading):
+        return ""
+    plan = project_root / "PLAN.md"
+    try:
+        if not plan.is_file() or plan.resolve(strict=True) != plan:
+            return ""
+        with plan.open(encoding="utf-8-sig") as stream:
+            excerpt = stream.read(min(max_chars, 600) - len(heading)).strip()
+    except (OSError, ValueError, RuntimeError):
+        return ""
+    return heading + excerpt if excerpt else ""
+
+
 def run_lifecycle_event(
     payload: dict[str, Any],
     *,
     event_type: str,
     surface: str,
     dry_run: bool = False,
+    enable_memory_delivery: bool = False,
+    memory_delivery_max_chars: int = 600,
 ) -> dict[str, Any]:
     normalized = normalize_lifecycle_payload(
         payload,
@@ -356,6 +624,11 @@ def run_lifecycle_event(
             "would_invoke_session_end": event_type == "session_end",
         }
 
+    _isolated_child_environment()  # Reject unsafe host settings before any lifecycle writes.
+
+    if event_type == "agent_stop":
+        return {**common, **_agent_stop(normalized, framework_root)}
+
     if event_type == "session_start":
         envelope = _write_session_envelope(
             normalized["session_id"],
@@ -364,8 +637,9 @@ def run_lifecycle_event(
             hook_event_name=normalized["hook_event_name"],
             source=payload.get("source"),
         )
-        return {
+        result = {
             **common,
+            "provider": envelope.get("provider", common["provider"]),
             "ok": True,
             "status": (
                 "session_envelope_preserved"
@@ -379,6 +653,102 @@ def run_lifecycle_event(
             **({"session_envelope_binding_reason": envelope["binding_reason"]}
                if envelope.get("binding_reason") else {}),
         }
+        result.update(_session_id_context(result, verified_provider=envelope.get("verified_provider")))
+        if not enable_memory_delivery and result["session_envelope_binding"] == "root_bound":
+            # A copied bridge can also run against an older framework checkout.
+            from runtime_hooks.core import _bound_session_start
+
+            opt_in = getattr(_bound_session_start, "has_memory_delivery_opt_in", None)
+            if opt_in is not None:
+                platform = "vscode" if result["provider"] == PROVIDER_BY_SURFACE["vscode"] else "copilot"
+                enable_memory_delivery = opt_in(normalized["project_root"], platform)
+        if enable_memory_delivery and result.get("ok"):
+            if (result["provider"] == PROVIDER_BY_SURFACE["vscode"]
+                    and result["session_envelope_binding"] == "root_bound"
+                    and result["status"] == "session_envelope_preserved" and payload.get("source") == "resume"):
+                plan_context = _resume_plan_context(normalized["project_root"], memory_delivery_max_chars)
+                if plan_context:
+                    result["additionalContext"] = "\n\n".join(
+                        part for part in (result.get("additionalContext"), plan_context) if part
+                    )
+            # Optional delivery never runs before mandatory identity binding succeeds.
+            try:
+                from runtime_hooks.core.memory_delivery import build_memory_delivery, format_platform_envelope
+
+                delivery = build_memory_delivery(
+                    normalized["project_root"], session_id=None,
+                    max_chars=memory_delivery_max_chars,
+                )
+                platform = "vscode_copilot" if normalized["surface"] == "vscode" else "copilot_cli"
+                memory_envelope = format_platform_envelope(delivery, platform)
+                context = memory_envelope.get("additionalContext", "")
+                inject = delivery["inject"] is True and bool(context)
+                source = delivery.get("source") or next(
+                    (line[len("source: "):] for line in delivery.get("payload", "").splitlines()
+                     if line.startswith("source: ")), None,
+                )
+                result["memory_delivery"] = {
+                    "inject": inject,
+                    "reason": "empty_envelope" if delivery["inject"] is True and not context else delivery["reason"],
+                    "source": source,
+                    "self_cost": delivery.get("self_cost", delivery.get("telemetry", {})),
+                }
+                if inject:
+                    existing_context = result.get("additionalContext")
+                    result["additionalContext"] = (
+                        existing_context + "\n\n" + context if existing_context else context
+                    )
+            except Exception as exc:
+                # Fail closed to the original read flow without changing lifecycle success.
+                result["memory_delivery"] = {
+                    "inject": False, "reason": f"unexpected_error:{type(exc).__name__}",
+                    "source": None, "self_cost": {},
+                }
+        return result
+
+    prepared = _prepared_session_end(normalized, framework_root, surface=surface)
+    if prepared is not None:
+        return {**common, **prepared}
+
+    # Legacy installations sent per-turn Stop/agentStop to session_end. Only an
+    # R2-prepared session above may close out at that execution point.
+    if normalized["hook_event_name"].casefold() in {"stop", "agentstop"}:
+        return {
+            **common,
+            "ok": True,
+            "status": "turn_stop_ignored",
+            "hook_event_name": normalized["hook_event_name"],
+        }
+
+    if _is_unprepared_vscode_end(normalized, surface=surface):
+        return {
+            **common,
+            "provider": VSCODE_PROVIDER if surface == "auto" else common["provider"],
+            "ok": True,
+            "status": "no_prepared_candidate",
+        }
+
+    # Only the legacy fallback can write daily memory without an R2 candidate.
+    # Keep its existing behavior for ordinary local memory, regardless of R2
+    # eligibility; a redirected memory directory must never reach that writer.
+    root = normalized["project_root"]
+    try:
+        memory_outside = not (root / "memory").resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError):
+        memory_outside = True
+    if memory_outside:
+        from governance_tools import prepare_closeout_candidate
+
+        preflight = getattr(prepare_closeout_candidate, "preflight_r2_consumer_capability", None)
+        capability = preflight(root, framework_root) if preflight is not None else {}
+        status = capability.get("status")
+        if status not in {"R2_UNSUPPORTED_EXTERNAL_FRAMEWORK", "R2_PREFLIGHT_ERROR"}:
+            status = "R2_UNSUPPORTED_REDIRECTED_MEMORY"
+        reason = "memory path resolves outside the project root or cannot be verified"
+        if capability.get("reason") and status != "R2_UNSUPPORTED_REDIRECTED_MEMORY":
+            reason += f"; {capability['reason']}"
+        return {**common, "ok": False, "status": status,
+                "persistence": "NOT PERSISTED", "reason": reason}
 
     result = _run_session_end(
         normalized["project_root"],
@@ -399,7 +769,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Bridge VS Code/Copilot lifecycle payloads to canonical AI Governance runtime."
     )
-    parser.add_argument("--event-type", required=True, choices=("session_start", "session_end"))
+    parser.add_argument("--event-type", required=True, choices=("session_start", "session_end", "agent_stop"))
     parser.add_argument(
         "--surface",
         required=True,
@@ -411,18 +781,67 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Normalize and resolve the payload without writing an envelope or invoking session_end.",
     )
+    parser.add_argument(
+        "--enable-memory-delivery", action="store_true",
+        help="Deliver verified memory context (also enabled by AI_GOVERNANCE_ENABLE_MEMORY_DELIVERY=1)",
+    )
+    parser.add_argument("--memory-delivery-max-chars", type=int, default=600)
     return parser
+
+
+def _read_bridge_payload() -> Any:
+    stream = sys.stdin
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        return json.loads(stream.read())
+    raw = buffer.read()
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    errors = getattr(stream, "errors", None) or "strict"
+    # VS Code keeps the stream's decoding when those bytes form valid JSON.
+    try:
+        payload = json.loads(raw.decode(encoding, errors=errors))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return json.loads(raw.decode("utf-8"))
+
+    # Both clients can send camelCase. Only the runtime record establishes CLI.
+    session_id = _first_text(payload, "session_id", "sessionId") if isinstance(payload, dict) else ""
+    if not session_id:
+        return payload
+    try:
+        if not __package__:
+            # The copied bridge has no framework on sys.path yet. Resolve it using
+            # the install location, before trusting any decoding of the payload cwd.
+            anchor = _installed_project_root() or Path(__file__).resolve().parents[3]
+            framework_root = str(resolve_framework_root(anchor))
+            if framework_root not in sys.path:
+                sys.path.insert(0, framework_root)
+        from governance_tools.copilot_session_state import provider_for_session
+
+        provider = provider_for_session(session_id)
+    except Exception:  # noqa: BLE001 - Only an encoding hint; lifecycle verification still runs.
+        return payload
+    if provider != PROVIDER_BY_SURFACE["copilot"]:
+        return payload
+
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return payload
+    return json.loads(decoded)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        payload = json.loads(sys.stdin.read())
+        payload = _read_bridge_payload()
         result = run_lifecycle_event(
             payload,
             event_type=args.event_type,
             surface=args.surface,
             dry_run=args.dry_run,
+            enable_memory_delivery=(args.enable_memory_delivery
+                                    or os.environ.get("AI_GOVERNANCE_ENABLE_MEMORY_DELIVERY") == "1"),
+            memory_delivery_max_chars=args.memory_delivery_max_chars,
         )
     except Exception as exc:  # noqa: BLE001
         result = {
@@ -431,7 +850,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "status": "bridge_error",
             "error": str(exc),
         }
-    print(json.dumps(result, ensure_ascii=False))
+    if result.get("provider") == "github-copilot" and "additionalContext" in result:
+        # CLI reads this JSON as UTF-8; VS Code keeps its existing stream settings.
+        reconfigure_stdout = getattr(sys.stdout, "reconfigure", None)
+        if callable(reconfigure_stdout):
+            reconfigure_stdout(encoding="utf-8")
+    # Escaped Unicode keeps opt-in PLAN text portable across VS Code hook shells.
+    ascii_output = result.get("provider") == PROVIDER_BY_SURFACE["vscode"] and bool(result.get("memory_delivery"))
+    print(json.dumps(result, ensure_ascii=ascii_output))
     return 0 if result.get("ok") else 1
 
 

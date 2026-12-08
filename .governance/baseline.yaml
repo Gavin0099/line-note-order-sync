@@ -19,7 +19,7 @@ initialized_by: governance_tools/adopt_governance.py
 # ── INTEGRITY ─────────────────────────────────────────────────────────────────
 # sha256.<file>: canonical-LF hash recorded at init/refresh time; "protected" files are hash-verified
 # overridable.<file>: protected = must not change | overridable = repo may extend freely
-sha256.AGENTS.base.md: d65823b9051d567ade1d6d82acd57118253523220dc7cc8badc655a0c24d2c4c
+sha256.AGENTS.base.md: f49e14ee4d7801b0f211e5f5ac82e43ba0e278f8bb8a3bdb03fcbdfc3f5dc126
 sha256.PLAN.md: 3f18651a8360a5faceadc18192adbd337c7a6ae755dde069271eaf297ce911ba
 sha256.contract.yaml: 2614c2217fcc22694dfc570e724a6e829ee0c4bf13787a0e4c6769b290d10a01
 sha256.AGENTS.md: 3292bc5b2b945ce2bd0a59f4293c00d29d7d08bb9b5fb928f903cba76eed29c6

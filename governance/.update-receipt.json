@@ -1,16 +1,16 @@
 {
   "receipt_version": "0.1",
   "receipt_type": "ai_governance_update",
-  "tool": "external_governance_submodule_updater",
+  "tool": "f7_full_update",
   "tool_mode": "apply",
-  "repo_root": "C:\\Users\\reiko\\Documents\\ChatGPT\\line-note-order-sync",
-  "framework_root": "C:\\Users\\reiko\\Documents\\ChatGPT\\line-note-order-sync\\ai-governance-framework",
+  "repo_root": "/Users/macminim4/Desktop/line-note-order-sync-latest",
+  "framework_root": "/Users/macminim4/Desktop/line-note-order-sync-latest/ai-governance-framework",
   "framework_before": "1f5b09e221096b3b4494d12e1db9e233e1c8de62",
-  "framework_after": "1f5b09e221096b3b4494d12e1db9e233e1c8de62",
-  "lock_adopted_commit": "1f5b09e221096b3b4494d12e1db9e233e1c8de62",
+  "framework_after": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29",
+  "lock_adopted_commit": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29",
   "lock_matches_checkout": true,
-  "update_status": "already_current",
-  "generated_at_utc": "2026-11-05T10:19:04Z",
+  "update_status": "partially_updated",
+  "generated_at_utc": "2026-12-08T15:31:37Z",
   "claim_boundary": [
     "receipt is review evidence, not proof",
     "no fetch truth is implied unless explicitly recorded",
@@ -30,6 +30,6 @@
     "target_source": "fresh_remote_fetch_head",
     "target_fresh_upstream_verified": true,
     "target_claim_boundary": "fresh upstream target verified; already_current/updated claims are allowed",
-    "target_head": "1f5b09e221096b3b4494d12e1db9e233e1c8de62"
+    "target_head": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29"
   }
 }
