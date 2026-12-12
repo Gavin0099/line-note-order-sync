@@ -3,14 +3,14 @@
   "receipt_type": "ai_governance_update",
   "tool": "f7_full_update",
   "tool_mode": "apply",
-  "repo_root": "/Users/macminim4/Desktop/line-note-order-sync-latest",
-  "framework_root": "/Users/macminim4/Desktop/line-note-order-sync-latest/ai-governance-framework",
-  "framework_before": "1f5b09e221096b3b4494d12e1db9e233e1c8de62",
-  "framework_after": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29",
-  "lock_adopted_commit": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29",
+  "repo_root": "/Users/macminim4/Desktop/line-note-order-sync",
+  "framework_root": "/Users/macminim4/Desktop/line-note-order-sync/ai-governance-framework",
+  "framework_before": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29",
+  "framework_after": "881b8c1a89a0f8cb1c2077ae1c3cc181cfd5e6b3",
+  "lock_adopted_commit": "881b8c1a89a0f8cb1c2077ae1c3cc181cfd5e6b3",
   "lock_matches_checkout": true,
   "update_status": "partially_updated",
-  "generated_at_utc": "2026-12-08T15:31:37Z",
+  "generated_at_utc": "2026-12-12T02:35:55Z",
   "claim_boundary": [
     "receipt is review evidence, not proof",
     "no fetch truth is implied unless explicitly recorded",
@@ -30,6 +30,6 @@
     "target_source": "fresh_remote_fetch_head",
     "target_fresh_upstream_verified": true,
     "target_claim_boundary": "fresh upstream target verified; already_current/updated claims are allowed",
-    "target_head": "3c8c22d7244dbbfaa9d1511ed877da8b56812f29"
+    "target_head": "881b8c1a89a0f8cb1c2077ae1c3cc181cfd5e6b3"
   }
 }
